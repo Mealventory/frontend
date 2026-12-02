@@ -10,6 +10,7 @@ import { deleteItemPhoto } from "@/src/lib/itemPhotoStorage";
 import { APP_GUTTER } from "@/src/lib/layout";
 import { DiscardReasonModal } from "@/src/components/domain/DiscardReasonModal";
 import type { WasteReason } from "@/src/lib/activityApi";
+import { StorageTipsCard } from "@/src/components/domain/StorageTipsCard";
 
 export default function ItemDetailScreen() {
   const { id } = useLocalSearchParams<{ id: string }>();
@@ -166,6 +167,8 @@ export default function ItemDetailScreen() {
             </View>
           ))}
         </View>
+
+        <StorageTipsCard name={item.name} />
 
         {item.remainingPercent != null && (
           <View
