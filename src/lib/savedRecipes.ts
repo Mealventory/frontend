@@ -1,6 +1,5 @@
-import { Platform } from "react-native";
-import * as SecureStore from "expo-secure-store";
 import type { Recipe } from "@/src/types";
+import { deleteChunkedValue, readChunkedValue, writeChunkedValue } from "./chunkedStorage";
 
 const STORAGE_PREFIX = "mealventory.savedRecipes";
 const MAX_SAVED_RECIPES = 50;
@@ -39,29 +38,15 @@ function recipeKey(userId: string, householdId: string, saveKey: string): string
 }
 
 async function readValue(key: string): Promise<string | null> {
-  if (Platform.OS === "web") {
-    const storage = (globalThis as any)?.localStorage;
-    return storage?.getItem?.(key) ?? null;
-  }
-  return SecureStore.getItemAsync(key);
+  return readChunkedValue(key);
 }
 
 async function writeValue(key: string, value: string): Promise<void> {
-  if (Platform.OS === "web") {
-    const storage = (globalThis as any)?.localStorage;
-    storage?.setItem?.(key, value);
-    return;
-  }
-  await SecureStore.setItemAsync(key, value);
+  await writeChunkedValue(key, value);
 }
 
 async function deleteValue(key: string): Promise<void> {
-  if (Platform.OS === "web") {
-    const storage = (globalThis as any)?.localStorage;
-    storage?.removeItem?.(key);
-    return;
-  }
-  await SecureStore.deleteItemAsync(key);
+  await deleteChunkedValue(key);
 }
 
 async function loadIndex(userId: string, householdId: string): Promise<string[]> {

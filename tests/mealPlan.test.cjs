@@ -9,6 +9,7 @@ function loadMealPlan() {
   const secureStore = {
     getItemAsync: async (key) => values.get(key) ?? null,
     setItemAsync: async (key, value) => {
+      if (Buffer.byteLength(value, "utf8") > 2048) throw new Error("SecureStore value exceeds 2048 bytes");
       values.set(key, value);
     },
     deleteItemAsync: async (key) => {
@@ -25,12 +26,25 @@ function loadMealPlan() {
     }).outputText,
     "pantryExpiry.cjs"
   );
+  const chunkedStorage = new Module("chunkedStorage");
+  chunkedStorage.require = (name) => {
+    if (name === "react-native") return { Platform: { OS: "ios" } };
+    if (name === "expo-secure-store") return secureStore;
+    throw new Error(`Unexpected storage import: ${name}`);
+  };
+  chunkedStorage._compile(
+    ts.transpileModule(fs.readFileSync("src/lib/chunkedStorage.ts", "utf8"), {
+      compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+    }).outputText,
+    "chunkedStorage.cjs"
+  );
   const source = fs.readFileSync("src/lib/mealPlan.ts", "utf8");
   const mod = new Module("mealPlan");
   mod.require = (name) => {
     if (name === "react-native") return { Platform: { OS: "ios" } };
     if (name === "expo-secure-store") return secureStore;
     if (name === "./pantryExpiry") return expiry.exports;
+    if (name === "./chunkedStorage") return chunkedStorage.exports;
     throw new Error(`Unexpected import: ${name}`);
   };
   mod._compile(
@@ -270,6 +284,19 @@ test("meal plan persistence is isolated by user and household", async () => {
   assert.deepEqual(await api.loadMealPlan("user-a", "home-a"), [meal]);
   assert.deepEqual(await api.loadMealPlan("user-a", "home-b"), []);
   assert.deepEqual(await api.loadMealPlan("user-b", "home-a"), []);
+});
+
+test("large planned meals round-trip through SecureStore chunks", async () => {
+  const { api, values } = loadMealPlan();
+  const meal = {
+    date: "2026-10-01",
+    slot: "dinner",
+    recipe: { ...recipe("large", "Detailed soup", ["Carrot"]), description: "🍲".repeat(900), steps: ["Cook ".repeat(700)] },
+  };
+
+  await api.savePlannedMeal("user", "home", meal);
+  assert.deepEqual(await api.loadMealPlan("user", "home"), [meal]);
+  assert.ok([...values.keys()].some((key) => key.includes("mealventory.mealPlan") && key.match(/-\w+\.\d+$/)));
 });
 
 test("persisted move swaps occupied slots and remove deletes only the selected meal", async () => {

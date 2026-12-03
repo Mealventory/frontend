@@ -19,6 +19,7 @@ function loadApi() {
     if (name === "react-native") return { Platform: { OS: "ios" } };
     if (name === "expo-secure-store") return {};
     if (name === "./pantryExpiry") return expiry.exports;
+    if (name === "./chunkedStorage") return {};
     throw new Error(`Unexpected import: ${name}`);
   };
   mealPlan._compile(ts.transpileModule(
