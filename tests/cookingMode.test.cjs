@@ -107,6 +107,7 @@ test("recipe detail exposes Start Cooking when a launch handler is provided", ()
     },
     "@/src/types": {},
     "@/src/lib/layout": { APP_GUTTER: 16, APP_PAGE_TOP: 20 },
+    "@/src/lib/ingredientSubstitutions": compile("src/lib/ingredientSubstitutions.ts"),
     "../atoms/Icon": { Icon: "Icon" },
   }).RecipeDetailView;
   hooks.reset();

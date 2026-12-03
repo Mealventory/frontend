@@ -1,12 +1,23 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { View, Text, ScrollView, TouchableOpacity, ActivityIndicator } from "react-native";
-import { Recipe } from "@/src/types";
+import { FoodItem, Recipe } from "@/src/types";
 import { APP_GUTTER, APP_PAGE_TOP } from "@/src/lib/layout";
+import {
+  SUBSTITUTION_DISCLAIMER,
+  type ConfirmedSubstitution,
+  type SubstitutionCandidate,
+  computeRecipeWithSubstitutions,
+  confirmSubstitution,
+  getSubstitutionsForRecipe,
+  revertSubstitution,
+} from "@/src/lib/ingredientSubstitutions";
 import { Icon } from "../atoms/Icon";
 
 export interface RecipeDetailViewProps {
   recipe: Recipe;
   inventoryItemNames: Set<string>;
+  inventory?: FoodItem[];
+  householdId?: string;
   pantryLoading?: boolean;
   pantryError?: string;
   onBack: () => void;
@@ -23,6 +34,8 @@ export interface RecipeDetailViewProps {
 export function RecipeDetailView({
   recipe,
   inventoryItemNames,
+  inventory = [],
+  householdId,
   pantryLoading = false,
   pantryError = "",
   onBack,
@@ -36,17 +49,47 @@ export function RecipeDetailView({
   const [shoppingBusy, setShoppingBusy] = useState(false);
   const [shoppingNotice, setShoppingNotice] = useState("");
   const [shoppingError, setShoppingError] = useState("");
+  const [showSubstitutions, setShowSubstitutions] = useState(false);
+  const [reviewCandidate, setReviewCandidate] = useState<SubstitutionCandidate | null>(null);
+  const [confirmedSubstitutions, setConfirmedSubstitutions] = useState<Record<string, ConfirmedSubstitution>>({});
+  const [rejectedKeys, setRejectedKeys] = useState<Record<string, boolean>>({});
 
-  const { missingIngredients, match } = useMemo(() => {
-    const missing = recipe.uses.filter(
-      (ingredient) => !inventoryItemNames.has(ingredient.trim().toLocaleLowerCase())
-    );
-    const have = recipe.uses.length - missing.length;
-    return {
-      missingIngredients: missing,
-      match: Math.round((have / Math.max(1, recipe.uses.length)) * 100),
-    };
-  }, [inventoryItemNames, recipe.uses]);
+  useEffect(() => {
+    setShowSubstitutions(false);
+    setReviewCandidate(null);
+    setConfirmedSubstitutions({});
+    setRejectedKeys({});
+  }, [recipe.id, householdId]);
+
+  const rawMissingIngredients = useMemo(
+    () =>
+      recipe.uses.filter(
+        (ingredient) => !inventoryItemNames.has(ingredient.trim().toLocaleLowerCase())
+      ),
+    [inventoryItemNames, recipe.uses]
+  );
+
+  const { missingIngredients, match, substitutedCount } = useMemo(
+    () =>
+      computeRecipeWithSubstitutions(
+        recipe.uses,
+        inventoryItemNames,
+        confirmedSubstitutions
+      ),
+    [recipe.uses, inventoryItemNames, confirmedSubstitutions]
+  );
+
+  const substitutionGroups = useMemo(() => {
+    if (!showSubstitutions || !householdId || rawMissingIngredients.length === 0) {
+      return [];
+    }
+    return getSubstitutionsForRecipe({
+      householdId,
+      requestHouseholdId: householdId,
+      missingIngredients: rawMissingIngredients,
+      inventory,
+    });
+  }, [showSubstitutions, householdId, rawMissingIngredients, inventory]);
 
   const pantryUnavailable = pantryLoading || Boolean(pantryError);
   const haveAll = !pantryUnavailable && missingIngredients.length === 0;
@@ -205,15 +248,22 @@ export function RecipeDetailView({
               Ingredients
             </Text>
             <Text className="text-[12px] text-text-muted mt-1">
-              {pantryError ? "Pantry readiness unavailable" : pantryLoading ? "Checking pantry…" : `${recipe.uses.length - missingIngredients.length} available · ${missingIngredients.length} missing`}
+              {pantryError
+                ? "Pantry readiness unavailable"
+                : pantryLoading
+                ? "Checking pantry…"
+                : `${recipe.uses.length - missingIngredients.length - substitutedCount} available${substitutedCount > 0 ? ` · ${substitutedCount} substituted` : ""} · ${missingIngredients.length} missing`}
             </Text>
           </View>
         </View>
 
         <View className="gap-2">
           {recipe.uses.map((ing) => {
-            const have = !pantryUnavailable && inventoryItemNames.has(ing.trim().toLocaleLowerCase());
-            const status = pantryError ? "Unavailable" : pantryLoading ? "Checking" : have ? "Available" : "Missing";
+            const key = ing.trim().toLocaleLowerCase();
+            const have = !pantryUnavailable && inventoryItemNames.has(key);
+            const swap = !pantryUnavailable ? confirmedSubstitutions[key] : undefined;
+            const covered = have || Boolean(swap);
+            const status = pantryError ? "Unavailable" : pantryLoading ? "Checking" : have ? "Available" : swap ? "Substituted" : "Missing";
             return (
               <View
                 key={ing}
@@ -222,41 +272,66 @@ export function RecipeDetailView({
                 <View className="flex-row items-center gap-3 flex-1">
                   <View
                     className={`w-5 h-5 rounded-full items-center justify-center ${
-                      have
+                      covered
                         ? "bg-brand-50 dark:bg-brand-500/20"
                         : "bg-ground-subtle"
                     }`}
                   >
                     <Icon
-                      name={have ? "Check" : "Plus"}
+                      name={covered ? "Check" : "Plus"}
                       size={12}
-                      color={have ? "#10B981" : "#94A3B8"}
+                      color={covered ? "#10B981" : "#94A3B8"}
                       strokeWidth={3}
                     />
                   </View>
-                  <Text
-                    className={`text-[14px] font-medium ${
-                      have ? "text-text-primary" : "text-text-muted"
-                    }`}
-                  >
-                    {ing}
-                  </Text>
+                  <View className="flex-1">
+                    <Text
+                      className={`text-[14px] font-medium ${
+                        covered ? "text-text-primary" : "text-text-muted"
+                      }`}
+                    >
+                      {ing}
+                    </Text>
+                    {swap && (
+                      <Text className="text-[12px] text-brand-500 mt-0.5">
+                        Using {swap.pantryItemName} ({swap.ratioNote})
+                      </Text>
+                    )}
+                  </View>
                 </View>
 
-                <View
-                  className={`px-2.5 py-0.5 rounded-full ${
-                    have
-                      ? "bg-brand-50 dark:bg-brand-500/20"
-                      : "bg-ground-subtle dark:bg-ground-elevated"
-                  }`}
-                >
-                  <Text
-                    className={`text-[11px] font-bold ${
-                      have ? "text-brand-500" : "text-text-muted"
+                <View className="flex-row items-center gap-2">
+                  {swap && (
+                    <TouchableOpacity
+                      accessibilityRole="button"
+                      accessibilityLabel={`Revert substitution for ${ing}`}
+                      onPress={() =>
+                        setConfirmedSubstitutions((current) =>
+                          revertSubstitution(current, ing)
+                        )
+                      }
+                      className="min-h-[32px] px-2.5 rounded-full border border-border-default justify-center"
+                    >
+                      <Text className="text-[11px] font-semibold text-text-secondary">
+                        Revert
+                      </Text>
+                    </TouchableOpacity>
+                  )}
+                  <View
+                    className={`px-2.5 py-0.5 rounded-full ${
+                      covered
+                        ? "bg-brand-50 dark:bg-brand-500/20"
+                        : "bg-ground-subtle dark:bg-ground-elevated"
                     }`}
                   >
-                    {status}
-                  </Text>
+                    <Text
+                      className={`text-[11px] font-bold ${
+                        covered ? "text-brand-500" : "text-text-muted"
+                      }`}
+                    >
+                      {status}
+                    </Text>
+                  </View>
                 </View>
               </View>
             );
@@ -264,6 +339,162 @@ export function RecipeDetailView({
         </View>
 
         {pantryError ? <Text accessibilityRole="alert" className="mb-3 text-[12px] font-semibold text-urgency-critical">{pantryError}</Text> : null}
+
+        {!pantryUnavailable && rawMissingIngredients.length > 0 && householdId && (
+          <View className="mt-3 gap-2">
+            <TouchableOpacity
+              activeOpacity={0.75}
+              accessibilityRole="button"
+              accessibilityLabel="Use what's in my kitchen"
+              onPress={() => {
+                setShowSubstitutions((open) => !open);
+                setReviewCandidate(null);
+              }}
+              className="min-h-[46px] px-4 rounded-xl border border-brand-500 bg-brand-50 dark:bg-brand-500/15 flex-row items-center justify-center gap-2"
+            >
+              <Icon name="Sparkles" size={16} color="#10B981" />
+              <Text className="text-[14px] font-bold text-brand-500">
+                {showSubstitutions ? "Hide kitchen substitutions" : "Use what's in my kitchen"}
+              </Text>
+            </TouchableOpacity>
+
+            {showSubstitutions && (
+              <View className="p-3.5 rounded-2xl bg-ground-surface dark:bg-ground-card border border-border-default gap-3">
+                <Text className="text-[12px] text-text-muted">
+                  {SUBSTITUTION_DISCLAIMER}
+                </Text>
+
+                {reviewCandidate && (
+                  <View className="p-3 rounded-xl bg-brand-50 dark:bg-brand-500/15 border border-brand-500/30 gap-2">
+                    <Text className="text-[13px] font-bold text-text-primary">
+                      Review substitution for {reviewCandidate.missingIngredient}
+                    </Text>
+                    <Text className="text-[12px] text-text-secondary">
+                      Use {reviewCandidate.pantryItemName} ({reviewCandidate.quantity}, {reviewCandidate.storageZone}) — {reviewCandidate.ratioNote}
+                    </Text>
+                    <Text className="text-[11px] text-text-muted">
+                      Confirming updates only this recipe plan; pantry inventory stays untouched until you cook.
+                    </Text>
+                    <View className="flex-row gap-2">
+                      <TouchableOpacity
+                        accessibilityRole="button"
+                        accessibilityLabel="Confirm substitution"
+                        onPress={() => {
+                          setConfirmedSubstitutions((current) =>
+                            confirmSubstitution(current, reviewCandidate)
+                          );
+                          setReviewCandidate(null);
+                        }}
+                        className="min-h-[44px] flex-1 px-3 rounded-xl bg-brand-500 items-center justify-center"
+                      >
+                        <Text className="text-[13px] font-bold text-white">Confirm substitution</Text>
+                      </TouchableOpacity>
+                      <TouchableOpacity
+                        accessibilityRole="button"
+                        accessibilityLabel="Cancel review"
+                        onPress={() => setReviewCandidate(null)}
+                        className="min-h-[44px] px-3 rounded-xl border border-border-default items-center justify-center"
+                      >
+                        <Text className="text-[13px] font-semibold text-text-secondary">Cancel</Text>
+                      </TouchableOpacity>
+                    </View>
+                  </View>
+                )}
+
+                {substitutionGroups.map((group) => {
+                  const visibleCandidates = group.candidates.filter((c) => !rejectedKeys[c.key]);
+                  const confirmed = confirmedSubstitutions[group.ingredient.trim().toLocaleLowerCase()];
+                  return (
+                    <View key={group.ingredient} className="p-3 rounded-xl bg-ground-canvas border border-border-default gap-2">
+                      <Text className="text-[13px] font-bold text-text-primary">
+                        Missing: {group.ingredient}
+                      </Text>
+
+                      {!group.hasDocumentedOptions || visibleCandidates.length === 0 ? (
+                        <Text className="text-[12px] text-text-muted">
+                          No credible pantry substitution available for this ingredient.
+                        </Text>
+                      ) : (
+                        visibleCandidates.map((candidate) => {
+                          const tierLabel =
+                            candidate.tier === "equivalent"
+                              ? "Equivalent"
+                              : candidate.tier === "approximate"
+                              ? "Approximate"
+                              : "Not recommended";
+                          const isConfirmed = confirmed?.pantryItemId === candidate.pantryItemId;
+                          return (
+                            <View key={candidate.key} className="p-2.5 rounded-xl bg-ground-surface border border-border-default gap-1.5">
+                              <View className="flex-row items-center justify-between gap-2">
+                                <Text className="text-[13px] font-bold text-text-primary flex-1">
+                                  {candidate.pantryItemName} ({candidate.quantity})
+                                </Text>
+                                <Text className="text-[11px] font-bold text-brand-500">
+                                  {tierLabel}
+                                </Text>
+                              </View>
+                              <Text className="text-[12px] text-text-secondary">
+                                {candidate.whyItWorks} ({candidate.ratioNote})
+                              </Text>
+                              <Text className="text-[11px] text-text-muted">
+                                Note: {candidate.limitations} · Source: {candidate.sourceNote}
+                              </Text>
+                              {!candidate.available ? (
+                                <Text className="text-[11px] font-semibold text-urgency-critical">
+                                  Unavailable: {candidate.unavailableReason?.replace("_", " ")}
+                                </Text>
+                              ) : isConfirmed ? (
+                                <TouchableOpacity
+                                  accessibilityRole="button"
+                                  accessibilityLabel={`Revert ${candidate.pantryItemName} substitution`}
+                                  onPress={() =>
+                                    setConfirmedSubstitutions((current) =>
+                                      revertSubstitution(current, candidate.missingIngredient)
+                                    )
+                                  }
+                                  className="min-h-[44px] px-3 rounded-xl border border-border-default items-center justify-center"
+                                >
+                                  <Text className="text-[12px] font-semibold text-text-secondary">
+                                    Revert substitution
+                                  </Text>
+                                </TouchableOpacity>
+                              ) : (
+                                <View className="flex-row gap-2">
+                                  <TouchableOpacity
+                                    accessibilityRole="button"
+                                    accessibilityLabel={`Review substitution ${candidate.pantryItemName}`}
+                                    onPress={() => setReviewCandidate(candidate)}
+                                    className="min-h-[44px] flex-1 px-3 rounded-xl bg-brand-500 items-center justify-center"
+                                  >
+                                    <Text className="text-[12px] font-bold text-white">
+                                      Review substitution
+                                    </Text>
+                                  </TouchableOpacity>
+                                  <TouchableOpacity
+                                    accessibilityRole="button"
+                                    accessibilityLabel={`Reject substitution ${candidate.pantryItemName}`}
+                                    onPress={() =>
+                                      setRejectedKeys((current) => ({ ...current, [candidate.key]: true }))
+                                    }
+                                    className="min-h-[44px] px-3 rounded-xl border border-border-default items-center justify-center"
+                                  >
+                                    <Text className="text-[12px] font-semibold text-text-secondary">
+                                      Reject
+                                    </Text>
+                                  </TouchableOpacity>
+                                </View>
+                              )}
+                            </View>
+                          );
+                        })
+                      )}
+                    </View>
+                  );
+                })}
+              </View>
+            )}
+          </View>
+        )}
 
         {!pantryUnavailable && missingIngredients.length > 0 && onAddMissingIngredients && (
           <TouchableOpacity

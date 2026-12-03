@@ -5,6 +5,7 @@ import {
   Linking,
   ScrollView,
   TextInput,
+  TouchableOpacity,
   View,
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
@@ -17,6 +18,22 @@ import { useInventory } from "@/src/context/InventoryContext";
 import { batchCreateInventoryItems } from "@/src/lib/inventoryApi";
 import { preparePurchasedInventoryItems } from "@/src/lib/shoppingPantry";
 import { APP_GUTTER, APP_PAGE_TOP } from "@/src/lib/layout";
+import { appStorage } from "@/src/lib/storage";
+import {
+  type HouseholdAisleState,
+  addStoreAisle,
+  assignProductToStoreAisle,
+  emptyHouseholdAisleState,
+  groupShoppingByAisle,
+  loadHouseholdAisleState,
+  reconcileAisleStateWithStores,
+  removeStoreAisle,
+  renameStoreAisle,
+  reorderStoreAisle,
+  saveHouseholdAisleState,
+  selectActiveStore,
+  toggleAisleCollapsed,
+} from "@/src/lib/storeAisles";
 import {
   addShoppingItem,
   clearCheckedShoppingItems,
@@ -72,6 +89,25 @@ export default function ShoppingTabScreen() {
   const [moving, setMoving] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  const [aisleState, setAisleState] = useState<HouseholdAisleState>(() =>
+    emptyHouseholdAisleState("")
+  );
+  const [customizingAisles, setCustomizingAisles] = useState(false);
+  const [newAisleName, setNewAisleName] = useState("");
+  const [renamingAisleId, setRenamingAisleId] = useState<string | null>(null);
+  const [renamingAisleName, setRenamingAisleName] = useState("");
+  const [assigningItemId, setAssigningItemId] = useState<string | null>(null);
+
+  const commitAisleState = useCallback(
+    (updater: (current: HouseholdAisleState) => HouseholdAisleState) => {
+      setAisleState((current) => {
+        const next = updater(current);
+        saveHouseholdAisleState(next, appStorage);
+        return next;
+      });
+    },
+    []
+  );
 
   const load = useCallback(async () => {
     if (!session || !household) {
@@ -82,13 +118,19 @@ export default function ShoppingTabScreen() {
       setStoreUrl("");
       setEditingStoreId(null);
       setStoreError("");
+      setAisleState(emptyHouseholdAisleState(""));
+      setCustomizingAisles(false);
+      setAssigningItemId(null);
       setLoading(false);
       return;
     }
+    const cachedAisleState = loadHouseholdAisleState(household.id, appStorage);
+    setAisleState(cachedAisleState);
     setLoading(true);
     setError("");
     try {
       setStoreError("");
+      let storesLoaded = true;
       const [shopping, replenishment, householdStores] = await Promise.all([
         listShoppingItems(session.access_token, household.id),
         listConsumedShoppingSuggestions(
@@ -96,6 +138,7 @@ export default function ShoppingTabScreen() {
           household.id
         ).catch(() => []),
         listHouseholdStores(session.access_token, household.id).catch((e) => {
+          storesLoaded = false;
           setStoreError(
             e instanceof Error ? e.message : "Could not load household stores."
           );
@@ -105,6 +148,14 @@ export default function ShoppingTabScreen() {
       setItems(shopping);
       setSuggestions(replenishment);
       setStores(householdStores);
+      if (storesLoaded) {
+        const reconciled = reconcileAisleStateWithStores(
+          cachedAisleState,
+          householdStores
+        );
+        setAisleState(reconciled);
+        saveHouseholdAisleState(reconciled, appStorage);
+      }
     } catch (e) {
       setError(
         e instanceof Error ? e.message : "Could not load the shopping list."
@@ -130,6 +181,24 @@ export default function ShoppingTabScreen() {
     const onList = new Set(items.map((item) => normalizedName(item.name)));
     return suggestions.filter((name) => !onList.has(normalizedName(name)));
   }, [items, suggestions]);
+
+  const activeLayout = useMemo(() => {
+    if (!aisleState.activeStoreId) return null;
+    return aisleState.layouts[aisleState.activeStoreId] || null;
+  }, [aisleState]);
+
+  const aisleGroups = useMemo(() => {
+    if (!activeLayout) return [];
+    return groupShoppingByAisle(items, activeLayout);
+  }, [items, activeLayout]);
+
+  const cachedOfflineStores = useMemo(() => {
+    if (stores.length > 0) return stores;
+    return Object.values(aisleState.layouts).map((layout) => ({
+      id: layout.storeId,
+      name: layout.storeName || "Saved store",
+    }));
+  }, [stores, aisleState.layouts]);
 
   const resetStoreForm = () => {
     setStoreName("");
@@ -473,6 +542,109 @@ export default function ShoppingTabScreen() {
     }
   };
 
+  const renderToBuyRow = (item: ShoppingItem) => (
+    <View key={item.id} className="gap-1.5">
+      <SwipeActionRow
+        disabled={moving || Boolean(busyId)}
+        testIDPrefix={`shopping-swipe-${item.id}`}
+        actions={[
+          {
+            key: "purchased",
+            label: "Purchased",
+            accessibilityLabel: `Mark ${item.name} as purchased`,
+            onPress: () => toggleItem(item),
+          },
+          {
+            key: "delete",
+            label: "Delete",
+            accessibilityLabel: `Delete ${item.name} from Shopping`,
+            tone: "danger",
+            onPress: () => deleteItem(item),
+          },
+        ]}
+      >
+        <View
+          className="bg-ground-card dark:bg-ground-elevated"
+          style={{ opacity: busyId === item.id ? 0.55 : 1 }}
+        >
+          <View className="flex-row items-center justify-between">
+            <View className="flex-1">
+              <Checkbox
+                checked={false}
+                label={quantityLabel(item)}
+                disabled={moving || Boolean(busyId)}
+                onToggle={() => void toggleItem(item)}
+                className="py-1"
+              />
+            </View>
+            {activeLayout && (
+              <TouchableOpacity
+                accessibilityRole="button"
+                accessibilityLabel={`Assign aisle for ${item.name}`}
+                onPress={() =>
+                  setAssigningItemId((current) =>
+                    current === item.id ? null : item.id
+                  )
+                }
+                className="min-h-[36px] px-2.5 rounded-lg border border-border-default justify-center"
+              >
+                <Typography variant="tiny" color="muted">
+                  Aisle
+                </Typography>
+              </TouchableOpacity>
+            )}
+          </View>
+        </View>
+      </SwipeActionRow>
+
+      {activeLayout && assigningItemId === item.id && (
+        <View className="flex-row flex-wrap gap-1.5 pl-2 pb-1">
+          {activeLayout.aisles.map((aisle) => (
+            <TouchableOpacity
+              key={aisle.id}
+              accessibilityRole="button"
+              accessibilityLabel={`Move ${item.name} to ${aisle.name}`}
+              onPress={() => {
+                commitAisleState((current) =>
+                  assignProductToStoreAisle(
+                    current,
+                    activeLayout.storeId,
+                    item.name,
+                    aisle.id
+                  )
+                );
+                setAssigningItemId(null);
+              }}
+              className="min-h-[36px] px-2.5 rounded-lg border border-border-default bg-ground-canvas justify-center"
+            >
+              <Typography variant="tiny">{aisle.name}</Typography>
+            </TouchableOpacity>
+          ))}
+          <TouchableOpacity
+            accessibilityRole="button"
+            accessibilityLabel={`Move ${item.name} to Unsorted`}
+            onPress={() => {
+              commitAisleState((current) =>
+                assignProductToStoreAisle(
+                  current,
+                  activeLayout.storeId,
+                  item.name,
+                  null
+                )
+              );
+              setAssigningItemId(null);
+            }}
+            className="min-h-[36px] px-2.5 rounded-lg border border-border-default bg-ground-canvas justify-center"
+          >
+            <Typography variant="tiny" color="muted">
+              Unsorted
+            </Typography>
+          </TouchableOpacity>
+        </View>
+      )}
+    </View>
+  );
+
   return (
     <SafeAreaView
       edges={["top", "left", "right"]}
@@ -596,6 +768,28 @@ export default function ShoppingTabScreen() {
                   </View>
                   <View className="flex-row flex-wrap gap-2">
                     <Button
+                      label={
+                        aisleState.activeStoreId === store.id
+                          ? "Exit Aisle Mode"
+                          : "Aisle Mode"
+                      }
+                      variant={
+                        aisleState.activeStoreId === store.id ? "primary" : "outline"
+                      }
+                      size="sm"
+                      disabled={Boolean(storeBusy)}
+                      onPress={() => {
+                        setAssigningItemId(null);
+                        commitAisleState((current) =>
+                          selectActiveStore(
+                            current,
+                            current.activeStoreId === store.id ? null : store.id,
+                            store.name
+                          )
+                        );
+                      }}
+                    />
+                    <Button
                       label="Up"
                       variant="ghost"
                       size="sm"
@@ -674,6 +868,190 @@ export default function ShoppingTabScreen() {
           </View>
         </View>
 
+        {cachedOfflineStores.length > 0 && (
+          <View className="mb-5 p-4 bg-ground-card rounded-2xl border border-border-default gap-3">
+            <View className="flex-row items-center justify-between gap-2">
+              <View className="flex-1">
+                <Typography variant="body" className="font-bold">
+                  Aisle Mode
+                </Typography>
+                <Typography variant="caption" color="muted">
+                  {activeLayout
+                    ? `Shopping route for ${activeLayout.storeName || "selected store"}`
+                    : "Choose a saved store to sort your list by aisle"}
+                </Typography>
+              </View>
+              {activeLayout && (
+                <Button
+                  label={customizingAisles ? "Done" : "Edit Aisles"}
+                  variant="outline"
+                  size="sm"
+                  onPress={() => setCustomizingAisles((v) => !v)}
+                />
+              )}
+            </View>
+
+            <View className="flex-row flex-wrap gap-2">
+              <TouchableOpacity
+                accessibilityRole="button"
+                accessibilityState={{ selected: !aisleState.activeStoreId }}
+                accessibilityLabel="Default list view"
+                onPress={() => {
+                  setCustomizingAisles(false);
+                  setAssigningItemId(null);
+                  commitAisleState((current) => selectActiveStore(current, null));
+                }}
+                className={`min-h-[40px] px-3 py-2 rounded-xl border justify-center ${
+                  !aisleState.activeStoreId
+                    ? "bg-brand-50 dark:bg-brand-500/20 border-brand-500"
+                    : "bg-ground-surface border-border-default"
+                }`}
+              >
+                <Typography variant="caption" className="font-semibold">
+                  Standard List
+                </Typography>
+              </TouchableOpacity>
+              {cachedOfflineStores.map((store) => {
+                const selected = aisleState.activeStoreId === store.id;
+                return (
+                  <TouchableOpacity
+                    key={store.id}
+                    accessibilityRole="button"
+                    accessibilityState={{ selected }}
+                    accessibilityLabel={`Shop ${store.name} by aisle`}
+                    onPress={() => {
+                      setAssigningItemId(null);
+                      commitAisleState((current) =>
+                        selectActiveStore(current, store.id, store.name)
+                      );
+                    }}
+                    className={`min-h-[40px] px-3 py-2 rounded-xl border justify-center ${
+                      selected
+                        ? "bg-brand-50 dark:bg-brand-500/20 border-brand-500"
+                        : "bg-ground-surface border-border-default"
+                    }`}
+                  >
+                    <Typography variant="caption" className="font-semibold">
+                      {store.name}
+                    </Typography>
+                  </TouchableOpacity>
+                );
+              })}
+            </View>
+
+            {customizingAisles && activeLayout && (
+              <View className="pt-3 border-t border-border-default gap-2">
+                <Typography variant="caption" className="font-bold">
+                  Store aisles (walk order)
+                </Typography>
+                {activeLayout.aisles.map((aisle, idx) => (
+                  <View
+                    key={aisle.id}
+                    className="p-2.5 rounded-xl bg-ground-surface border border-border-default gap-2"
+                  >
+                    {renamingAisleId === aisle.id ? (
+                      <View className="flex-row items-center gap-2">
+                        <TextInput
+                          accessibilityLabel={`Rename aisle ${aisle.name}`}
+                          value={renamingAisleName}
+                          onChangeText={setRenamingAisleName}
+                          className="flex-1 min-h-[40px] px-3 rounded-lg border border-border-default bg-ground-canvas text-text-primary"
+                        />
+                        <Button
+                          label="Save"
+                          size="sm"
+                          onPress={() => {
+                            commitAisleState((current) =>
+                              renameStoreAisle(
+                                current,
+                                activeLayout.storeId,
+                                aisle.id,
+                                renamingAisleName
+                              )
+                            );
+                            setRenamingAisleId(null);
+                            setRenamingAisleName("");
+                          }}
+                        />
+                      </View>
+                    ) : (
+                      <View className="flex-row items-center justify-between gap-2">
+                        <Typography variant="caption" className="font-semibold flex-1">
+                          {idx + 1}. {aisle.name}
+                        </Typography>
+                        <View className="flex-row gap-1">
+                          <Button
+                            label="Up"
+                            variant="ghost"
+                            size="sm"
+                            disabled={idx === 0}
+                            onPress={() =>
+                              commitAisleState((current) =>
+                                reorderStoreAisle(current, activeLayout.storeId, idx, -1)
+                              )
+                            }
+                          />
+                          <Button
+                            label="Down"
+                            variant="ghost"
+                            size="sm"
+                            disabled={idx === activeLayout.aisles.length - 1}
+                            onPress={() =>
+                              commitAisleState((current) =>
+                                reorderStoreAisle(current, activeLayout.storeId, idx, 1)
+                              )
+                            }
+                          />
+                          <Button
+                            label="Rename"
+                            variant="ghost"
+                            size="sm"
+                            onPress={() => {
+                              setRenamingAisleId(aisle.id);
+                              setRenamingAisleName(aisle.name);
+                            }}
+                          />
+                          <Button
+                            label="Delete"
+                            variant="ghost"
+                            size="sm"
+                            onPress={() =>
+                              commitAisleState((current) =>
+                                removeStoreAisle(current, activeLayout.storeId, aisle.id)
+                              )
+                            }
+                          />
+                        </View>
+                      </View>
+                    )}
+                  </View>
+                ))}
+                <View className="flex-row items-center gap-2 pt-1">
+                  <TextInput
+                    accessibilityLabel="New aisle name"
+                    value={newAisleName}
+                    onChangeText={setNewAisleName}
+                    placeholder="Add aisle (e.g. Beverages)"
+                    placeholderTextColor="#94A3B8"
+                    className="flex-1 min-h-[44px] px-3 rounded-xl border border-border-default bg-ground-canvas text-text-primary"
+                  />
+                  <Button
+                    label="Add Aisle"
+                    size="sm"
+                    disabled={!newAisleName.trim()}
+                    onPress={() => {
+                      commitAisleState((current) =>
+                        addStoreAisle(current, activeLayout.storeId, newAisleName)
+                      );
+                      setNewAisleName("");
+                    }}
+                  />
+                </View>
+              </View>
+            )}
+          </View>
+        )}
+
         {availableSuggestions.length > 0 && (
           <View className="mb-5 p-4 bg-ground-card rounded-2xl border border-border-default gap-3">
             <View className="flex-row items-center gap-3">
@@ -745,42 +1123,46 @@ export default function ShoppingTabScreen() {
                 <Typography variant="caption" color="muted">
                   Everything on the list has been picked up.
                 </Typography>
+              ) : activeLayout ? (
+                <View className="gap-3">
+                  {aisleGroups
+                    .filter((group) => group.totalCount > 0)
+                    .map((group) => (
+                      <View
+                        key={group.id}
+                        className="rounded-xl border border-border-default bg-ground-surface p-3 gap-2"
+                      >
+                        <TouchableOpacity
+                          accessibilityRole="button"
+                          accessibilityState={{ expanded: !group.collapsed }}
+                          accessibilityLabel={`${group.name} aisle, ${group.toBuyItems.length} to buy`}
+                          onPress={() =>
+                            commitAisleState((current) =>
+                              toggleAisleCollapsed(
+                                current,
+                                activeLayout.storeId,
+                                group.id
+                              )
+                            )
+                          }
+                          className="flex-row items-center justify-between min-h-[36px]"
+                        >
+                          <Typography variant="caption" className="font-bold">
+                            {group.name} ({group.toBuyItems.length} left · {group.totalCount} total)
+                          </Typography>
+                          <Icon
+                            name={group.collapsed ? "ChevronRight" : "ChevronDown"}
+                            size={16}
+                            color="#64748B"
+                          />
+                        </TouchableOpacity>
+
+                        {!group.collapsed && group.toBuyItems.map(renderToBuyRow)}
+                      </View>
+                    ))}
+                </View>
               ) : (
-                toBuy.map((item) => (
-                  <SwipeActionRow
-                    key={item.id}
-                    disabled={moving || Boolean(busyId)}
-                    testIDPrefix={`shopping-swipe-${item.id}`}
-                    actions={[
-                      {
-                        key: "purchased",
-                        label: "Purchased",
-                        accessibilityLabel: `Mark ${item.name} as purchased`,
-                        onPress: () => toggleItem(item),
-                      },
-                      {
-                        key: "delete",
-                        label: "Delete",
-                        accessibilityLabel: `Delete ${item.name} from Shopping`,
-                        tone: "danger",
-                        onPress: () => deleteItem(item),
-                      },
-                    ]}
-                  >
-                    <View
-                      className="bg-ground-card dark:bg-ground-elevated"
-                      style={{ opacity: busyId === item.id ? 0.55 : 1 }}
-                    >
-                      <Checkbox
-                        checked={false}
-                        label={quantityLabel(item)}
-                        disabled={moving || Boolean(busyId)}
-                        onToggle={() => void toggleItem(item)}
-                        className="py-1"
-                      />
-                    </View>
-                  </SwipeActionRow>
-                ))
+                toBuy.map(renderToBuyRow)
               )}
             </View>
 

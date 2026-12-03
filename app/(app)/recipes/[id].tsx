@@ -117,6 +117,8 @@ export default function RecipeDetailRouteScreen() {
       <RecipeDetailView
         recipe={recipe}
         inventoryItemNames={inventoryNames}
+        inventory={inventory}
+        householdId={household?.id}
         pantryLoading={inventoryLoading}
         pantryError={inventoryError}
         saved={isRecipeSaved(recipe)}
