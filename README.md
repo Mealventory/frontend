@@ -158,6 +158,29 @@ See [Offline inventory cache](docs/offline-cache.md) for architecture, setup, an
 
 Recipes can be created from the **Saved** view and shared with the selected household. See [Household saved recipes](docs/saved-recipes.md) for the entry flow, snapshot defaults, and duplicate behavior.
 
+
+## Cooking progress persistence
+
+Cooking mode saves the current instruction and an absolute timer deadline in
+device storage so a user can return to the same recipe after closing and
+relaunching the app. Records are versioned and scoped to the signed-in user,
+selected household and recipe ID. Edited recipe instructions invalidate the
+previous progress rather than restoring a timer against a different step.
+
+Progress uses the existing Supabase auth storage adapter: Expo SecureStore on
+iOS/Android (including Expo Go), and localStorage on web. No database migration
+or additional package is required. A timer that elapsed while the app was
+closed appears as **Timer complete** instead of restarting its full duration.
+Cancelling a timer saves the cancellation; finishing a meal clears that
+recipe's cooking record, while signing out purges the user's recorded sessions.
+
+To verify manually: start a recipe, advance to step two, start a timer, force
+quit and reopen the app, then return to cooking. Check that the same step and
+remaining timer duration are shown. Repeat after the timer expires; then
+switch households/accounts and confirm progress is not shared. Run
+`node --test tests/cookingSession.test.cjs tests/cookingMode.test.cjs` for
+the automated persistence and screen checks.
+
 ## Mobile end-to-end smoke tests
 
 Critical mobile journeys are covered with Maestro using an isolated in-memory test mode. The suite does not require production credentials or production data.
