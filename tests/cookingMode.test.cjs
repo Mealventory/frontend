@@ -14,7 +14,7 @@ function compile(path, mocks = {}) {
     ts.transpileModule(fs.readFileSync(path, "utf8"), {
       compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX },
     }).outputText,
-    path
+    path,
   );
   return mod.exports;
 }
@@ -22,6 +22,7 @@ function compile(path, mocks = {}) {
 function reactHarness() {
   let cursor = 0;
   const slots = [];
+  let effects = [];
   return {
     react: {
       useState(value) {
@@ -35,12 +36,30 @@ function reactHarness() {
         cursor++;
         return fn();
       },
-      useEffect() {
-        cursor++;
+      useEffect(fn, deps) {
+        const index = cursor++;
+        const previous = slots[index];
+        const changed = !previous || !deps || !previous.deps ||
+          deps.some((value, i) => value !== previous.deps[i]);
+        if (!changed) return;
+        previous?.cleanup?.();
+        const entry = { deps };
+        slots[index] = entry;
+        effects.push(() => { entry.cleanup = fn(); });
       },
     },
-    reset() {
-      cursor = 0;
+    reset() { cursor = 0; },
+    async flush() {
+      const pending = effects;
+      effects = [];
+      pending.forEach((run) => run());
+      // Flush async SecureStore reads and write chains in microtasks.
+      await new Promise((resolve) => setImmediate(resolve));
+    },
+    cleanup() {
+      slots.forEach((entry) => {
+        if (entry && typeof entry.cleanup === "function") entry.cleanup();
+      });
     },
   };
 }
@@ -51,7 +70,16 @@ function walk(node) {
   return [node, ...walk(node.props?.children)];
 }
 
-const cooking = compile("src/lib/cookingSession.ts");
+const backing = new Map();
+const adapter = {
+  async getItem(key) { return backing.get(key) ?? null; },
+  async setItem(key, val) { backing.set(key, val); },
+  async removeItem(key) { backing.delete(key); },
+};
+const cooking = compile("src/lib/cookingSession.ts", {
+  "./authStorage": { authStorageAdapter: adapter },
+});
+
 const recipe = {
   id: "cook-one",
   name: "Test Pasta",
@@ -65,7 +93,9 @@ const recipe = {
   steps: ["Simmer sauce for 2 minutes", "Add pasta", "Serve immediately"],
 };
 
-function modeHarness() {
+const scope = { userId: "user-A", householdId: "home-A", recipeId: recipe.id };
+
+function modeHarness(identity = scope) {
   const hooks = reactHarness();
   const mocks = {
     react: hooks.react,
@@ -73,7 +103,13 @@ function modeHarness() {
       jsx: (type, props) => ({ type, props }),
       jsxs: (type, props) => ({ type, props }),
     },
-    "react-native": { Text: "Text", TouchableOpacity: "TouchableOpacity", View: "View" },
+    "react-native": {
+      Text: "Text",
+      TouchableOpacity: "TouchableOpacity",
+      View: "View",
+      ActivityIndicator: "ActivityIndicator",
+      AppState: { addEventListener: () => ({ remove() {} }) },
+    },
     "react-native-safe-area-context": { SafeAreaView: "SafeAreaView" },
     "expo-keep-awake": { useKeepAwake: () => {} },
     "@/src/components/atoms/Icon": { Icon: "Icon" },
@@ -82,11 +118,21 @@ function modeHarness() {
   const View = compile("src/components/domain/CookingModeView.tsx", mocks).CookingModeView;
   let finished = 0;
   let backed = 0;
-  function render() {
+
+  async function render() {
     hooks.reset();
-    return walk(View({ recipe, onBack: () => backed++, onFinish: () => finished++ }));
+    walk(View({ recipe, scope: identity, onBack: () => backed++, onFinish: () => finished++ }));
+    await hooks.flush();
+    hooks.reset();
+    const tree = walk(View({ recipe, scope: identity, onBack: () => backed++, onFinish: () => finished++ }));
+    await hooks.flush();
+    return tree;
   }
-  return { render, get finished() { return finished; }, get backed() { return backed; } };
+  return {
+    render, cleanup: hooks.cleanup,
+    get finished() { return finished; },
+    get backed() { return backed; },
+  };
 }
 
 test("recipe detail exposes Start Cooking when a launch handler is provided", () => {
@@ -122,46 +168,63 @@ test("recipe detail exposes Start Cooking when a launch handler is provided", ()
   assert.equal(starts, 1);
 });
 
-test("cooking mode moves between steps and restores progress after reopening", () => {
-  cooking.clearCookingSession(recipe.id);
+test("cooking mode restores current step across a simulated process restart", async () => {
+  await cooking.clearCookingSession(scope);
   const first = modeHarness();
-  let nodes = first.render();
-  nodes.find((node) => node.props?.accessibilityLabel === "Next cooking step").props.onPress();
-  nodes = first.render();
-  assert.ok(nodes.find((node) => node.type === "Text" && node.props?.children === "Step 2"));
+  let nodes = await first.render();
+  nodes.find((n) => n.props?.accessibilityLabel === "Next cooking step").props.onPress();
+  await new Promise((r) => setImmediate(r));
+  nodes = await first.render();
+  assert.ok(nodes.find((n) => n.type === "Text" && n.props?.children === "Step 2"));
+  first.cleanup();
 
-  const reopened = modeHarness();
-  nodes = reopened.render();
-  assert.ok(nodes.find((node) => node.type === "Text" && node.props?.children === "Step 2"));
-  cooking.clearCookingSession(recipe.id);
+  const restarted = modeHarness();
+  nodes = await restarted.render();
+  assert.ok(nodes.find((n) => n.type === "Text" && n.props?.children === "Step 2"));
+  restarted.cleanup();
+  await cooking.clearCookingSession(scope);
 });
 
-test("timed steps can start and cancel a timer without leaving cooking mode", () => {
-  cooking.clearCookingSession(recipe.id);
+test("timed steps start and cancel a persisted timer", async () => {
+  await cooking.clearCookingSession(scope);
   const h = modeHarness();
-  let nodes = h.render();
-  const start = nodes.find((node) => node.props?.accessibilityLabel === "Start 2:00 cooking timer");
+  let nodes = await h.render();
+  const start = nodes.find((n) => n.props?.accessibilityLabel === "Start 2:00 cooking timer");
   assert.ok(start);
   start.props.onPress();
+  await new Promise((r) => setImmediate(r));
 
-  nodes = h.render();
-  const cancel = nodes.find((node) => node.props?.accessibilityLabel === "Cancel cooking timer");
+  nodes = await h.render();
+  const cancel = nodes.find((n) => n.props?.accessibilityLabel === "Cancel cooking timer");
   assert.ok(cancel);
   cancel.props.onPress();
+  await new Promise((r) => setImmediate(r));
 
-  nodes = h.render();
-  assert.ok(nodes.find((node) => node.props?.accessibilityLabel === "Start 2:00 cooking timer"));
-  cooking.clearCookingSession(recipe.id);
+  nodes = await h.render();
+  assert.ok(nodes.find((n) => n.props?.accessibilityLabel === "Start 2:00 cooking timer"));
+  h.cleanup();
+  await cooking.clearCookingSession(scope);
 });
 
-test("finish meal opens review without discarding cooking progress", () => {
-  cooking.clearCookingSession(recipe.id);
-  cooking.saveCookingStep(recipe.id, 2, recipe.steps.length);
+test("finish meal opens review without discarding progress before completion", async () => {
+  await cooking.clearCookingSession(scope);
+  await cooking.saveCookingStep(scope, 2, recipe.steps);
   const h = modeHarness();
-  const nodes = h.render();
-  const finish = nodes.find((node) => node.props?.accessibilityLabel === "Finish meal");
+  const nodes = await h.render();
+  const finish = nodes.find((n) => n.props?.accessibilityLabel === "Finish meal");
   assert.ok(finish);
   finish.props.onPress();
   assert.equal(h.finished, 1);
-  assert.equal(cooking.readCookingSession(recipe.id, recipe.steps.length).stepIndex, 2);
+  assert.equal((await cooking.readCookingSession(scope, recipe.steps)).stepIndex, 2);
+  h.cleanup();
+  await cooking.clearCookingSession(scope);
+});
+
+test("cooking route scopes storage to authenticated user, household and recipe", () => {
+  const route = fs.readFileSync("app/(app)/recipes/[id]/cook.tsx", "utf8");
+  assert.match(route, /scope=\{\{ userId: session\.user\.id, householdId: household\.id, recipeId: recipe\.id \}\}/);
+  const review = fs.readFileSync("src/components/domain/RecipeCompletionReview.tsx", "utf8");
+  assert.match(review, /clearCookingSession\(\{ userId, householdId, recipeId: recipe\.id \}\)/);
+  const auth = fs.readFileSync("src/context/AuthContext.tsx", "utf8");
+  assert.match(auth, /clearUserCookingSessions\(previousUserId\)/);
 });
