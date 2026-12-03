@@ -88,7 +88,7 @@ export function RecipeCompletionReview({ recipe, householdId, userId, onBack, on
       await writeCompletion(scope, completed);
       if (!alive.current) return;
       setRecord(completed);
-      clearCookingSession(recipe.id);
+      await clearCookingSession({ userId, householdId, recipeId: recipe.id });
       await refreshInventory();
     } catch (e) {
       if (alive.current) {
@@ -119,7 +119,7 @@ export function RecipeCompletionReview({ recipe, householdId, userId, onBack, on
       await writeCompletion(scope, finished);
       if (!alive.current) return;
       setRecord(finished); setLeftoverPortions(String(servings));
-      clearCookingSession(recipe.id);
+      await clearCookingSession({ userId, householdId, recipeId: recipe.id });
     } catch (e) {
       if (alive.current) setError(e instanceof Error ? e.message : 'Could not save this meal review.');
     } finally { lock.current = false; if (alive.current) setBusy(false); }
