@@ -165,3 +165,18 @@ test("invalid identity and timer inputs are rejected without persisting a record
   await assert.rejects(store.startTimer(scope(), 1, 30, steps, NaN));
   assert.equal(disk.saved.size, 0);
 });
+
+test("encoded user, household and recipe delimiters cannot collide", async () => {
+  const disk = memoryAdapter();
+  const store = cooking.createCookingSessionStore(disk);
+  const first = scope("a.b", "c", "recipe");
+  const second = scope("a", "b.c", "recipe");
+  await store.saveStep(first, 1, steps);
+  await store.saveStep(second, 2, steps);
+  const restarted = cooking.createCookingSessionStore(disk);
+  assert.equal((await restarted.read(first, steps)).stepIndex, 1);
+  assert.equal((await restarted.read(second, steps)).stepIndex, 2);
+  await restarted.clearUser("a.b");
+  assert.equal((await restarted.read(first, steps)).stepIndex, 0);
+  assert.equal((await restarted.read(second, steps)).stepIndex, 2);
+});
