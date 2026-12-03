@@ -60,9 +60,27 @@ export default function CookingModeRouteScreen() {
     onDone={() => router.replace({ pathname: "/(app)/recipes/[id]", params: { id: recipe.id } } as any)}
   />;
 
+  if (!session || !household) {
+    return (
+      <SafeAreaView className="flex-1 bg-ground-canvas items-center justify-center p-6">
+        <Text className="text-text-primary text-center">Sign in and select a kitchen to resume cooking.</Text>
+        <TouchableOpacity
+          accessibilityRole="button"
+          accessibilityLabel="Return to Recipes"
+          onPress={() => router.replace("/(app)/(tabs)/recipes" as any)}
+          className="mt-4 px-5 py-3 rounded-xl bg-brand-500"
+        >
+          <Text className="text-white font-bold">Return to Recipes</Text>
+        </TouchableOpacity>
+      </SafeAreaView>
+    );
+  }
+
   return (
     <CookingModeView
+      key={`${session.user.id}:${household.id}:${recipe.id}`}
       recipe={recipe}
+      scope={{ userId: session.user.id, householdId: household.id, recipeId: recipe.id }}
       onBack={() => router.back()}
       onFinish={() => setReview(true)}
     />

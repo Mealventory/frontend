@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useState } from 'react';
-import { Text, TouchableOpacity, View } from "react-native";
+import { useEffect, useState } from 'react';
+import { ActivityIndicator, AppState, Text, TouchableOpacity, View } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { useKeepAwake } from "expo-keep-awake";
 import type { Recipe } from "@/src/types";
@@ -13,25 +13,48 @@ import {
   startCookingTimer,
   suggestedTimerSeconds,
   type CookingTimerState,
+  type CookingSessionScope,
 } from "@/src/lib/cookingSession";
 
 interface CookingModeViewProps {
   recipe: Recipe;
+  scope: CookingSessionScope;
   onBack: () => void;
   onFinish: () => void;
 }
 
-export function CookingModeView({ recipe, onBack, onFinish }: CookingModeViewProps) {
+export function CookingModeView({ recipe, scope, onBack, onFinish }: CookingModeViewProps) {
   useKeepAwake();
 
   const stepCount = recipe.steps.length;
-  const initialSession = useMemo(
-    () => readCookingSession(recipe.id, stepCount),
-    [recipe.id, stepCount]
-  );
-  const [stepIndex, setStepIndex] = useState(initialSession.stepIndex);
-  const [timer, setTimer] = useState<CookingTimerState | null>(initialSession.timer);
+  const recipeSignature = JSON.stringify(recipe.steps);
+  const [stepIndex, setStepIndex] = useState(0);
+  const [timer, setTimer] = useState<CookingTimerState | null>(null);
+  const [restoring, setRestoring] = useState(true);
+  const [saveError, setSaveError] = useState("");
   const [now, setNow] = useState(Date.now());
+
+  useEffect(() => {
+    let active = true;
+    setRestoring(true);
+    setStepIndex(0);
+    setTimer(null);
+    setSaveError("");
+    void readCookingSession(scope, recipe.steps)
+      .then((saved) => {
+        if (!active) return;
+        setStepIndex(saved.stepIndex);
+        setTimer(saved.timer);
+        setNow(Date.now());
+      })
+      .catch(() => {
+        if (active) setSaveError("Could not restore cooking progress.");
+      })
+      .finally(() => {
+        if (active) setRestoring(false);
+      });
+    return () => { active = false; };
+  }, [scope.userId, scope.householdId, scope.recipeId, recipeSignature]);
 
   const currentStep = recipe.steps[stepIndex] || "No instructions are available for this recipe.";
   const suggestedSeconds = suggestedTimerSeconds(currentStep);
@@ -48,36 +71,62 @@ export function CookingModeView({ recipe, onBack, onFinish }: CookingModeViewPro
       setNow(nextNow);
       if (nextNow >= timer.endsAt) clearInterval(interval);
     }, 1000);
-    return () => clearInterval(interval);
+    const appState = AppState.addEventListener("change", (state) => {
+      if (state === "active") setNow(Date.now());
+    });
+    return () => {
+      clearInterval(interval);
+      appState.remove();
+    };
   }, [timer?.endsAt]);
 
-  const goToStep = (nextIndex: number) => {
+  const goToStep = async (nextIndex: number) => {
     if (!stepCount) return;
-    const next = saveCookingStep(recipe.id, nextIndex, stepCount);
-    setStepIndex(next.stepIndex);
+    try {
+      const next = await saveCookingStep(scope, nextIndex, recipe.steps);
+      setStepIndex(next.stepIndex);
+      setSaveError("");
+    } catch {
+      setSaveError("Could not save this cooking step. Please try again.");
+    }
   };
 
-  const startTimer = () => {
+  const startTimer = async () => {
     if (!suggestedSeconds) return;
-    const nextTimer = startCookingTimer(
-      recipe.id,
-      stepIndex,
-      suggestedSeconds,
-      stepCount,
-      Date.now()
-    );
-    setTimer(nextTimer);
-    setNow(Date.now());
+    try {
+      const nextTimer = await startCookingTimer(
+        scope, stepIndex, suggestedSeconds, recipe.steps, Date.now()
+      );
+      setTimer(nextTimer);
+      setNow(Date.now());
+      setSaveError("");
+    } catch {
+      setSaveError("Could not save the timer. Please try again.");
+    }
   };
 
-  const cancelTimer = () => {
-    cancelCookingTimer(recipe.id, stepCount);
-    setTimer(null);
+  const cancelTimer = async () => {
+    try {
+      await cancelCookingTimer(scope, recipe.steps);
+      setTimer(null);
+      setSaveError("");
+    } catch {
+      setSaveError("Could not cancel the timer. Please try again.");
+    }
   };
 
   const finish = () => {
     onFinish();
   };
+
+  if (restoring) {
+    return (
+      <SafeAreaView className="flex-1 bg-ground-canvas items-center justify-center">
+        <ActivityIndicator size="large" color="#10B981" />
+        <Text className="text-text-muted mt-3">Restoring cooking progress…</Text>
+      </SafeAreaView>
+    );
+  }
 
   return (
     <SafeAreaView edges={["top", "bottom", "left", "right"]} className="flex-1 bg-ground-canvas">
@@ -151,7 +200,7 @@ export function CookingModeView({ recipe, onBack, onFinish }: CookingModeViewPro
                   <TouchableOpacity
                     accessibilityRole="button"
                     accessibilityLabel="Cancel cooking timer"
-                    onPress={cancelTimer}
+                    onPress={() => void cancelTimer()}
                     className="min-h-[44px] rounded-xl border border-border-default items-center justify-center"
                   >
                     <Text className="text-[13px] font-semibold text-text-secondary">
@@ -172,7 +221,7 @@ export function CookingModeView({ recipe, onBack, onFinish }: CookingModeViewPro
                   <TouchableOpacity
                     accessibilityRole="button"
                     accessibilityLabel={`Start ${formatCookingTimer(suggestedSeconds || 0)} cooking timer`}
-                    onPress={startTimer}
+                    onPress={() => void startTimer()}
                     className="min-h-[44px] px-4 rounded-xl bg-brand-500 flex-row items-center gap-2"
                   >
                     <Icon name="Timer" size={16} color="#FFFFFF" />
@@ -187,13 +236,18 @@ export function CookingModeView({ recipe, onBack, onFinish }: CookingModeViewPro
         </View>
 
         <View className="gap-3">
+          {!!saveError && (
+            <Text accessibilityRole="alert" className="text-urgency-critical text-[13px]">
+              {saveError}
+            </Text>
+          )}
           <View className="flex-row gap-3">
             <TouchableOpacity
               accessibilityRole="button"
               accessibilityLabel="Previous cooking step"
               accessibilityState={{ disabled: isFirst }}
               disabled={isFirst}
-              onPress={() => goToStep(stepIndex - 1)}
+              onPress={() => void goToStep(stepIndex - 1)}
               className="flex-1 min-h-[56px] rounded-2xl border border-border-default bg-ground-surface items-center justify-center flex-row gap-2"
               style={{ opacity: isFirst ? 0.4 : 1 }}
             >
@@ -205,7 +259,7 @@ export function CookingModeView({ recipe, onBack, onFinish }: CookingModeViewPro
               <TouchableOpacity
                 accessibilityRole="button"
                 accessibilityLabel="Next cooking step"
-                onPress={() => goToStep(stepIndex + 1)}
+                onPress={() => void goToStep(stepIndex + 1)}
                 className="flex-1 min-h-[56px] rounded-2xl bg-brand-500 items-center justify-center flex-row gap-2"
               >
                 <Text className="text-[15px] font-bold text-white">Next</Text>

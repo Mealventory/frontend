@@ -6,6 +6,7 @@ import { supabase, initialRecovery } from '../lib/supabase';
 import { acceptRecoveryLink } from '../lib/account';
 import type { Household } from '../lib/householdApi';
 import { appStorage } from '../lib/storage';
+import { clearUserCookingSessions } from '../lib/cookingSession';
 import {
   E2E_EMAIL,
   E2E_ENABLED,
@@ -63,7 +64,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       const previousUserId = userId;
       if (previousUserId !== next?.user.id) {
         setHousehold(null);
-        if (previousUserId) appStorage.removeItem(householdSelectionKey(previousUserId));
+        if (previousUserId) {
+          appStorage.removeItem(householdSelectionKey(previousUserId));
+          void clearUserCookingSessions(previousUserId).catch(() => {});
+        }
       }
       userId = next?.user.id;
       setSession(next); setReady(true);
@@ -141,6 +145,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const signOutE2E = () => {
     if (!E2E_ENABLED) return;
+    if (session?.user.id) void clearUserCookingSessions(session.user.id).catch(() => {});
     setSession(null);
     setHousehold(null);
     setRecovery(false);
