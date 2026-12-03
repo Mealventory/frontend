@@ -22,6 +22,23 @@ import { useInventory } from "@/src/context/InventoryContext";
 import { useAuth } from "@/src/context/AuthContext";
 import { localDay, pantryView, ExpiryGroup } from "@/src/lib/pantryExpiry";
 import { APP_GUTTER } from "@/src/lib/layout";
+import {
+    BULK_ZONE_OPTIONS,
+    DISCARD_REASON_OPTIONS,
+    type BulkExecutionResult,
+    type BulkOperation,
+    type BulkUndoEntry,
+    type DiscardReason,
+    buildBulkPreview,
+    clearVisibleSelection,
+    executeBulkPantryOperation,
+    selectVisibleItems,
+    toggleItemSelection,
+    undoBulkPantryOperation,
+} from "@/src/lib/bulkPantry";
+import type { StorageZone } from "@/src/types";
+
+let bulkActionLock = false;
 
 const categories = [
     "All",
@@ -84,6 +101,8 @@ export default function PantryDashboardScreen() {
         inventory,
         openItem,
         refreshInventory,
+        updateItem,
+        transitionItem,
         inventoryLoading,
         inventoryError,
     } = useInventory();
@@ -95,6 +114,19 @@ export default function PantryDashboardScreen() {
     const [search, setSearch] = useState("");
     const [query, setQuery] = useState("");
     const [today, setToday] = useState(localDay);
+    const [selectMode, setSelectMode] = useState(false);
+    const [selectedIds, setSelectedIds] = useState<string[]>([]);
+    const [bulkActionType, setBulkActionType] = useState<"move" | "expiry" | "consume" | "discard">("move");
+    const [bulkTargetZone, setBulkTargetZone] = useState<StorageZone>("fridge");
+    const [bulkExpiryDate, setBulkExpiryDate] = useState("");
+    const [bulkUndatedPolicy, setBulkUndatedPolicy] = useState<"skip" | "apply">("skip");
+    const [bulkDiscardReason, setBulkDiscardReason] = useState<DiscardReason>("expired");
+    const [bulkConfirmDiscard, setBulkConfirmDiscard] = useState(false);
+    const [bulkPreviewOpen, setBulkPreviewOpen] = useState(false);
+    const [bulkBusy, setBulkBusy] = useState(false);
+    const [bulkError, setBulkError] = useState("");
+    const [bulkResult, setBulkResult] = useState<BulkExecutionResult | null>(null);
+    const [bulkUndo, setBulkUndo] = useState<{ householdId: string; entries: BulkUndoEntry[] } | null>(null);
 
     useEffect(() => {
         const timer = setTimeout(() => setQuery(search), 250);
@@ -132,6 +164,13 @@ export default function PantryDashboardScreen() {
         setZone(requestedZone ?? "All zones");
         setGroup("all");
         setFilterOpen(false);
+        setSelectMode(false);
+        setSelectedIds([]);
+        setBulkConfirmDiscard(false);
+        setBulkPreviewOpen(false);
+        setBulkError("");
+        setBulkResult(null);
+        setBulkUndo(null);
     }, [household?.id, session?.user.id, requestedZone]);
 
     const activeFilterCount =
@@ -150,6 +189,105 @@ export default function PantryDashboardScreen() {
             ),
         [inventory, today, zone, selectedCat, query, group]
     );
+
+    const bulkOperation: BulkOperation = useMemo(() => {
+        if (bulkActionType === "move") {
+            return { type: "move", targetZone: bulkTargetZone };
+        }
+        if (bulkActionType === "expiry") {
+            return {
+                type: "expiry",
+                expiryDate: bulkExpiryDate.trim(),
+                undatedPolicy: bulkUndatedPolicy,
+            };
+        }
+        return {
+            type: "status",
+            action: bulkActionType,
+            reason: bulkActionType === "discard" ? bulkDiscardReason : undefined,
+        };
+    }, [bulkActionType, bulkTargetZone, bulkExpiryDate, bulkUndatedPolicy, bulkDiscardReason]);
+
+    const bulkPreview = useMemo(
+        () => buildBulkPreview(inventory, selectedIds, bulkOperation),
+        [inventory, selectedIds, bulkOperation]
+    );
+
+    const runBulkOperation = async () => {
+        if (bulkBusy || bulkActionLock || !household?.id) return;
+        setBulkBusy(true);
+        setBulkError("");
+        setBulkResult(null);
+        const lockRef = {
+            get current() {
+                return bulkActionLock;
+            },
+            set current(value: boolean) {
+                bulkActionLock = value;
+            },
+        };
+        try {
+            const result = await executeBulkPantryOperation({
+                activeHouseholdId: household.id,
+                requestHouseholdId: household.id,
+                householdItems: inventory,
+                selectedIds,
+                operation: bulkOperation,
+                confirmed: bulkConfirmDiscard,
+                lockRef,
+                updateItem,
+                transitionItem,
+            });
+            setBulkResult(result);
+            setBulkUndo(
+                result.undoEntries.length > 0
+                    ? { householdId: household.id, entries: result.undoEntries }
+                    : null
+            );
+            if (result.status === "success") {
+                setSelectedIds([]);
+                setBulkPreviewOpen(false);
+                setBulkConfirmDiscard(false);
+            } else {
+                const retryIds = new Set([
+                    ...result.conflicted.map((item) => item.id),
+                    ...result.failed.map((item) => item.id),
+                ]);
+                setSelectedIds((current) => current.filter((id) => retryIds.has(id)));
+            }
+        } catch (error) {
+            setBulkError(error instanceof Error ? error.message : "Could not apply bulk changes.");
+        } finally {
+            setBulkBusy(false);
+        }
+    };
+
+    const runBulkUndo = async () => {
+        if (!bulkUndo || bulkBusy || !household?.id) return;
+        setBulkBusy(true);
+        setBulkError("");
+        try {
+            const undoRes = await undoBulkPantryOperation({
+                activeHouseholdId: household.id,
+                originalHouseholdId: bulkUndo.householdId,
+                currentInventory: inventory,
+                undoEntries: bulkUndo.entries,
+                updateItem,
+            });
+            setBulkUndo(null);
+            if (undoRes.failed.length > 0) {
+                setBulkError(
+                    `Restored ${undoRes.restored.length}; could not undo: ${undoRes.failed.map((f) => f.name).join(", ")}.`
+                );
+            } else {
+                setBulkResult(null);
+            }
+        } catch (error) {
+            setBulkError(error instanceof Error ? error.message : "Could not undo bulk changes.");
+        } finally {
+            setBulkBusy(false);
+        }
+    };
 
     const header = (
         <View className="gap-3 pb-4">
@@ -222,6 +360,272 @@ export default function PantryDashboardScreen() {
                     </TouchableOpacity>
                 </View>
             </View>
+
+            {!inventoryError && inventory.length > 0 && (
+                <View className="flex-row items-center justify-between gap-2">
+                    <TouchableOpacity
+                        accessibilityRole="button"
+                        accessibilityState={{ selected: selectMode }}
+                        accessibilityLabel={selectMode ? "Done selecting items" : "Select items"}
+                        onPress={() => {
+                            setSelectMode((current) => {
+                                const next = !current;
+                                if (!next) {
+                                    setBulkPreviewOpen(false);
+                                    setBulkConfirmDiscard(false);
+                                }
+                                return next;
+                            });
+                        }}
+                        className={`min-h-[44px] px-4 rounded-xl border flex-row items-center gap-2 ${selectMode
+                                ? "bg-brand-50 dark:bg-brand-500/20 border-brand-500"
+                                : "bg-ground-surface border-border-default"
+                            }`}
+                    >
+                        <Icon
+                            name={selectMode ? "Check" : "ListChecks"}
+                            size={18}
+                            color={selectMode ? "#10B981" : "#64748B"}
+                        />
+                        <Typography variant="caption" className="font-semibold">
+                            {selectMode ? `Done (${selectedIds.length} selected)` : "Select items"}
+                        </Typography>
+                    </TouchableOpacity>
+
+                    {bulkUndo && bulkUndo.entries.length > 0 && (
+                        <Button
+                            label="Undo last bulk change"
+                            variant="ghost"
+                            disabled={bulkBusy}
+                            onPress={() => void runBulkUndo()}
+                        />
+                    )}
+                </View>
+            )}
+
+            {selectMode && (
+                <View className="p-4 rounded-2xl bg-ground-surface border border-border-default gap-3">
+                    <View className="flex-row items-center justify-between flex-wrap gap-2">
+                        <Typography variant="body" className="font-bold">
+                            {selectedIds.length} selected
+                        </Typography>
+                        <View className="flex-row gap-2">
+                            <Button
+                                label={`Select visible (${view.items.length})`}
+                                variant="outline"
+                                size="sm"
+                                disabled={view.items.length === 0 || bulkBusy}
+                                onPress={() =>
+                                    setSelectedIds((current) =>
+                                        selectVisibleItems(current, view.items)
+                                    )
+                                }
+                            />
+                            <Button
+                                label="Clear"
+                                variant="ghost"
+                                size="sm"
+                                disabled={selectedIds.length === 0 || bulkBusy}
+                                onPress={() =>
+                                    setSelectedIds((current) =>
+                                        clearVisibleSelection(current, view.items)
+                                    )
+                                }
+                            />
+                        </View>
+                    </View>
+
+                    <View className="flex-row flex-wrap gap-2">
+                        {(
+                            [
+                                { id: "move", label: "Move zone" },
+                                { id: "expiry", label: "Expiry date" },
+                                { id: "consume", label: "Consume" },
+                                { id: "discard", label: "Discard" },
+                            ] as const
+                        ).map((op) => (
+                            <TouchableOpacity
+                                key={op.id}
+                                accessibilityRole="button"
+                                accessibilityState={{ selected: bulkActionType === op.id }}
+                                accessibilityLabel={`Bulk action ${op.label}`}
+                                onPress={() => {
+                                    setBulkActionType(op.id);
+                                    setBulkConfirmDiscard(false);
+                                }}
+                                className={`min-h-[44px] px-3 py-2 rounded-xl border justify-center ${bulkActionType === op.id
+                                        ? "bg-brand-50 dark:bg-brand-500/20 border-brand-500"
+                                        : "bg-ground-canvas border-border-default"
+                                    }`}
+                            >
+                                <Typography variant="caption" className="font-semibold">
+                                    {op.label}
+                                </Typography>
+                            </TouchableOpacity>
+                        ))}
+                    </View>
+
+                    {bulkActionType === "move" && (
+                        <View className="flex-row flex-wrap gap-2">
+                            {BULK_ZONE_OPTIONS.map((opt) => (
+                                <TouchableOpacity
+                                    key={opt.id}
+                                    accessibilityRole="button"
+                                    accessibilityState={{ selected: bulkTargetZone === opt.id }}
+                                    accessibilityLabel={`Move to ${opt.label}`}
+                                    onPress={() => setBulkTargetZone(opt.id)}
+                                    className={`min-h-[44px] px-3 py-2 rounded-xl border justify-center ${bulkTargetZone === opt.id
+                                            ? "bg-brand-50 dark:bg-brand-500/20 border-brand-500"
+                                            : "bg-ground-canvas border-border-default"
+                                        }`}
+                                >
+                                    <Typography variant="caption">{opt.label}</Typography>
+                                </TouchableOpacity>
+                            ))}
+                        </View>
+                    )}
+
+                    {bulkActionType === "expiry" && (
+                        <View className="gap-2">
+                            <TextInput
+                                accessibilityLabel="Bulk expiry date YYYY-MM-DD"
+                                placeholder="YYYY-MM-DD"
+                                placeholderTextColor="#94A3B8"
+                                value={bulkExpiryDate}
+                                onChangeText={setBulkExpiryDate}
+                                className="min-h-[44px] px-3 rounded-xl border border-border-default bg-ground-canvas text-text-primary"
+                            />
+                            <TouchableOpacity
+                                accessibilityRole="checkbox"
+                                accessibilityState={{ checked: bulkUndatedPolicy === "apply" }}
+                                accessibilityLabel="Also set expiry date on undated items"
+                                onPress={() =>
+                                    setBulkUndatedPolicy((p) => (p === "skip" ? "apply" : "skip"))
+                                }
+                                className="min-h-[44px] px-3 rounded-xl border border-border-default bg-ground-canvas justify-center"
+                            >
+                                <Typography variant="caption">
+                                    {bulkUndatedPolicy === "apply"
+                                        ? "Undated items: confirm applying this date"
+                                        : "Undated items: skip (safe default)"}
+                                </Typography>
+                            </TouchableOpacity>
+                        </View>
+                    )}
+
+                    {bulkActionType === "discard" && (
+                        <View className="gap-2">
+                            <View className="flex-row flex-wrap gap-2">
+                                {DISCARD_REASON_OPTIONS.map((reason) => (
+                                    <TouchableOpacity
+                                        key={reason.id}
+                                        accessibilityRole="button"
+                                        accessibilityState={{ selected: bulkDiscardReason === reason.id }}
+                                        accessibilityLabel={`Discard reason ${reason.label}`}
+                                        onPress={() => setBulkDiscardReason(reason.id)}
+                                        className={`min-h-[44px] px-3 py-2 rounded-xl border justify-center ${bulkDiscardReason === reason.id
+                                                ? "bg-brand-50 dark:bg-brand-500/20 border-brand-500"
+                                                : "bg-ground-canvas border-border-default"
+                                            }`}
+                                    >
+                                        <Typography variant="caption">{reason.label}</Typography>
+                                    </TouchableOpacity>
+                                ))}
+                            </View>
+                            <TouchableOpacity
+                                accessibilityRole="checkbox"
+                                accessibilityState={{ checked: bulkConfirmDiscard }}
+                                accessibilityLabel="Confirm discarding selected items"
+                                onPress={() => setBulkConfirmDiscard((c) => !c)}
+                                className="min-h-[44px] px-3 rounded-xl border border-border-default bg-ground-canvas justify-center"
+                            >
+                                <Typography variant="caption" color="critical">
+                                    {bulkConfirmDiscard
+                                        ? "Confirmed: discard selected items"
+                                        : "Tap to confirm discarding selected items"}
+                                </Typography>
+                            </TouchableOpacity>
+                        </View>
+                    )}
+
+                    <View className="gap-2">
+                        <Button
+                            label={bulkPreviewOpen ? "Hide preview" : "Preview changes"}
+                            variant="outline"
+                            disabled={selectedIds.length === 0}
+                            onPress={() => setBulkPreviewOpen((o) => !o)}
+                        />
+                        {bulkPreviewOpen && (
+                            <View className="p-3 rounded-xl bg-ground-canvas border border-border-default gap-1">
+                                <Typography variant="caption" className="font-bold">
+                                    Will update: {bulkPreview.applicable.length} · Skipped: {bulkPreview.skipped.length}
+                                </Typography>
+                                {bulkPreview.validationError && (
+                                    <Typography variant="caption" color="critical">
+                                        {bulkPreview.validationError}
+                                    </Typography>
+                                )}
+                                {bulkPreview.applicable.map((entry) => (
+                                    <Typography key={entry.id} variant="caption">
+                                        {entry.name}: {entry.actionSummary}
+                                    </Typography>
+                                ))}
+                                {bulkPreview.skipped.map((entry) => (
+                                    <Typography key={entry.id} variant="caption" color="muted">
+                                        Skipped {entry.name}: {entry.reason}
+                                    </Typography>
+                                ))}
+                            </View>
+                        )}
+                        <Button
+                            label={bulkBusy ? "Applying..." : `Apply to ${bulkPreview.applicable.length} items`}
+                            loading={bulkBusy}
+                            disabled={
+                                bulkBusy ||
+                                bulkPreview.applicable.length === 0 ||
+                                Boolean(bulkPreview.validationError) ||
+                                (bulkPreview.requiresConfirmation && !bulkConfirmDiscard)
+                            }
+                            onPress={() => void runBulkOperation()}
+                        />
+                    </View>
+                </View>
+            )}
+
+            {!!bulkError && (
+                <View className="p-3 rounded-xl bg-urgency-critical-bg border border-urgency-critical/30">
+                    <Typography variant="caption" color="critical">
+                        {bulkError}
+                    </Typography>
+                </View>
+            )}
+
+            {bulkResult && (
+                <View className="p-3 rounded-xl bg-ground-surface border border-border-default gap-1">
+                    <Typography variant="caption" className="font-bold">
+                        {bulkResult.status === "success"
+                            ? `Updated ${bulkResult.completed.length} item(s).`
+                            : bulkResult.status === "partial"
+                            ? `Partial batch: ${bulkResult.completed.length} updated, ${bulkResult.conflicted.length + bulkResult.failed.length} need attention.`
+                            : `Batch failed: ${bulkResult.conflicted.length + bulkResult.failed.length} item(s) could not be updated.`}
+                    </Typography>
+                    {bulkResult.skipped.length > 0 && (
+                        <Typography variant="caption" color="muted">
+                            Skipped: {bulkResult.skipped.map((s) => `${s.name} (${s.reason})`).join(", ")}
+                        </Typography>
+                    )}
+                    {bulkResult.conflicted.map((item) => (
+                        <Typography key={item.id} variant="caption" color="critical">
+                            Conflict ({item.name}): {item.message}
+                        </Typography>
+                    ))}
+                    {bulkResult.failed.map((item) => (
+                        <Typography key={item.id} variant="caption" color="critical">
+                            Failed ({item.name}): {item.message}
+                        </Typography>
+                    ))}
+                </View>
+            )}
 
             <View className="flex-row items-center min-h-[44px] px-3.5 bg-ground-surface border border-border-default rounded-xl">
                 <Icon name="Search" size={16} color="#94A3B8" />
@@ -332,17 +736,46 @@ export default function PantryDashboardScreen() {
                 data={inventoryError ? [] : view.items}
                 keyExtractor={(item) => item.id}
                 ListHeaderComponent={header}
-                renderItem={({ item }) => (
-                    <PantryItemCard
-                        key={`${session?.user.id}:${household?.id}:${item.id}`}
-                        item={item}
-                        today={today}
-                        onPress={(selected) => {
-                            openItem(selected);
-                            router.push(`/(app)/inventory/${selected.id}` as any);
-                        }}
-                    />
-                )}
+                renderItem={({ item }) =>
+                    selectMode ? (
+                        <TouchableOpacity
+                            accessibilityRole="checkbox"
+                            accessibilityState={{ checked: selectedIds.includes(item.id) }}
+                            accessibilityLabel={`Select ${item.name}`}
+                            onPress={() =>
+                                setSelectedIds((current) => toggleItemSelection(current, item.id))
+                            }
+                            className={`p-4 rounded-[20px] border flex-row items-center justify-between gap-3 ${selectedIds.includes(item.id)
+                                    ? "bg-brand-50 dark:bg-brand-500/15 border-brand-500"
+                                    : "bg-ground-surface border-border-default"
+                                }`}
+                        >
+                            <View className="flex-1">
+                                <Typography variant="body" className="font-bold">
+                                    {item.name}
+                                </Typography>
+                                <Typography variant="caption" color="muted">
+                                    {item.quantity} · {item.storageZone || "pantry"} · {item.expDate}
+                                </Typography>
+                            </View>
+                            <Icon
+                                name={selectedIds.includes(item.id) ? "CheckCircle2" : "Circle"}
+                                size={22}
+                                color={selectedIds.includes(item.id) ? "#10B981" : "#94A3B8"}
+                            />
+                        </TouchableOpacity>
+                    ) : (
+                        <PantryItemCard
+                            key={`${session?.user.id}:${household?.id}:${item.id}`}
+                            item={item}
+                            today={today}
+                            onPress={(selected) => {
+                                openItem(selected);
+                                router.push(`/(app)/inventory/${selected.id}` as any);
+                            }}
+                        />
+                    )
+                }
                 ItemSeparatorComponent={() => <View className="h-2.5" />}
                 refreshControl={
                     <RefreshControl
