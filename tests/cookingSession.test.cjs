@@ -160,7 +160,7 @@ test("overlapping step writes serialize and the newest step survives restart", a
 test("invalid identity and timer inputs are rejected without persisting a record", async () => {
   const disk = memoryAdapter();
   const store = cooking.createCookingSessionStore(disk);
-  await assert.rejects(store.read(scope("", "house-A", "recipe-A"), steps));
+  assert.throws(() => store.read(scope("", "house-A", "recipe-A"), steps));
   await assert.rejects(store.startTimer(scope(), 1, NaN, steps, 0));
   await assert.rejects(store.startTimer(scope(), 1, 30, steps, NaN));
   assert.equal(disk.saved.size, 0);
