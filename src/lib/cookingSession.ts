@@ -34,12 +34,14 @@ function scopeKey(scope: CookingSessionScope): string {
   }
   // Each component is escaped individually to avoid scope collisions.
   return SESSION_PREFIX +
-    [scope.userId, scope.householdId, scope.recipeId].map(encodeURIComponent).join(".");
+    [scope.userId, scope.householdId, scope.recipeId]
+      .map((part) => encodeURIComponent(part).replace(/\\./g, "%2E"))
+      .join(".");
 }
 
 function indexKey(userId: string): string {
   if (!userId) throw new Error("A user is required to clear cooking progress.");
-  return USER_INDEX_PREFIX + encodeURIComponent(userId);
+  return USER_INDEX_PREFIX + encodeURIComponent(userId).replace(/\\./g, "%2E");
 }
 
 function fingerprint(steps: readonly string[]) {
@@ -203,7 +205,7 @@ export function createCookingSessionStore(storage: AuthStorageAdapter) {
         const name = indexKey(userId);
         const keys = parseIndex(await storage.getItem(name));
         // Never let a corrupted index name remove arbitrary storage keys.
-        const prefix = SESSION_PREFIX + encodeURIComponent(userId) + ".";
+        const prefix = SESSION_PREFIX + encodeURIComponent(userId).replace(/\\./g, "%2E") + ".";
         for (const key of keys) {
           if (key.startsWith(prefix)) await storage.removeItem(key);
         }
